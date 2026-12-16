@@ -104,9 +104,8 @@ impl ExecutionClient {
             );
         }
 
-        let clob_cfg = ClobConfig::builder()
-            .use_server_time(cfg.polymarket.use_server_time)
-            .build();
+        let builder_code = resolve_optional_builder_code_from_env();
+        let clob_cfg = build_clob_config(cfg.polymarket.use_server_time, builder_code);
         let client =
             ClobClient::new(&cfg.polymarket.clob_http_url, clob_cfg).with_context(|| {
                 format!(
@@ -122,6 +121,7 @@ impl ExecutionClient {
             signature_type = ?SignatureType::Eoa,
             is_proxy = false,
             is_safe = false,
+            builder_code_configured = builder_code.is_some(),
             "configuring wallet for CLOB auth"
         );
 
@@ -634,5 +634,153 @@ impl ExecutionSimClient {
             canceled: order_ids.to_vec(),
             not_canceled: Vec::new(),
         })
+    }
+}
+
+/// Parses an optional 32-byte `0x`-prefixed hex Polymarket builder code.
+///
+/// Defaults to `None` when unset or blank; rejects `B256::ZERO` and malformed
+/// values with a warning rather than aborting order execution.
+pub(crate) fn parse_optional_builder_code(raw: Option<&str>) -> Option<B256> {
+    let trimmed = raw?.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let hex_body = trimmed
+        .strip_prefix("0x")
+        .or_else(|| trimmed.strip_prefix("0X"));
+    let Some(hex_body) = hex_body else {
+        tracing::warn!(
+            builder_code_len = trimmed.len(),
+            "ignoring invalid builder code: expected 0x-prefixed 64-hex-char string"
+        );
+        return None;
+    };
+    let normalized = format!("0x{hex_body}");
+    match B256::from_str(&normalized) {
+        Ok(code) if code != B256::ZERO => Some(code),
+        Ok(_) => {
+            tracing::warn!("ignoring all-zero builder code");
+            None
+        }
+        Err(err) => {
+            tracing::warn!(error = %err, "ignoring malformed builder code");
+            None
+        }
+    }
+}
+
+/// Resolves an optional builder code from `POLYMARKET_BUILDER_CODE` (or fallback `POLY_BUILDER_CODE`).
+pub(crate) fn resolve_optional_builder_code_from_env() -> Option<B256> {
+    let primary = env::var("POLYMARKET_BUILDER_CODE").ok();
+    if primary.as_deref().is_some_and(|v| !v.trim().is_empty()) {
+        return parse_optional_builder_code(primary.as_deref());
+    }
+    let secondary = env::var("POLY_BUILDER_CODE").ok();
+    parse_optional_builder_code(secondary.as_deref())
+}
+
+/// Builds a [`ClobConfig`] attaching `builder_code` only when explicitly configured.
+pub(crate) fn build_clob_config(use_server_time: bool, builder_code: Option<B256>) -> ClobConfig {
+    let builder = ClobConfig::builder().use_server_time(use_server_time);
+    match builder_code {
+        Some(code) => builder.builder_code(code).build(),
+        None => builder.build(),
+    }
+}
+
+#[cfg(test)]
+mod builder_code_tests {
+    use super::*;
+    use std::sync::Mutex;
+
+    static ENV_LOCK: Mutex<()> = Mutex::new(());
+    const SAMPLE_HEX: &str = "0x26d8dc5aebe5a8892cc89139a7793c0005bb8f7e7202ff20d9adfa37e013a5eb";
+
+    #[test]
+    fn parse_returns_none_when_unset_or_blank() {
+        assert_eq!(parse_optional_builder_code(None), None);
+        assert_eq!(parse_optional_builder_code(Some("")), None);
+        assert_eq!(parse_optional_builder_code(Some("   \t\n ")), None);
+    }
+
+    #[test]
+    fn parse_accepts_lowercase_and_uppercase_0x_prefix() {
+        let expected = B256::from_str(SAMPLE_HEX).expect("valid sample B256");
+        assert_eq!(
+            parse_optional_builder_code(Some(SAMPLE_HEX)),
+            Some(expected)
+        );
+
+        let upper = format!("0X{}", SAMPLE_HEX.trim_start_matches("0x").to_uppercase());
+        assert_eq!(
+            parse_optional_builder_code(Some(&format!("  {upper} "))),
+            Some(expected)
+        );
+    }
+
+    #[test]
+    fn parse_rejects_zero_and_malformed_values() {
+        let zero = format!("0x{}", "0".repeat(64));
+        assert_eq!(parse_optional_builder_code(Some(&zero)), None);
+        assert_eq!(parse_optional_builder_code(Some("not-hex")), None);
+        assert_eq!(parse_optional_builder_code(Some("0x1234")), None);
+        assert_eq!(
+            parse_optional_builder_code(Some(SAMPLE_HEX.trim_start_matches("0x"))),
+            None
+        );
+    }
+
+    #[test]
+    fn env_resolution_prefers_polymarket_builder_code_and_falls_back() {
+        let _guard = ENV_LOCK.lock().expect("env lock poisoned");
+        let prev_primary = env::var_os("POLYMARKET_BUILDER_CODE");
+        let prev_secondary = env::var_os("POLY_BUILDER_CODE");
+
+        let alt_hex = "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        env::remove_var("POLYMARKET_BUILDER_CODE");
+        env::remove_var("POLY_BUILDER_CODE");
+        assert_eq!(resolve_optional_builder_code_from_env(), None);
+
+        env::set_var("POLY_BUILDER_CODE", alt_hex);
+        assert_eq!(
+            resolve_optional_builder_code_from_env(),
+            Some(B256::from_str(alt_hex).expect("valid alt B256"))
+        );
+
+        env::set_var("POLYMARKET_BUILDER_CODE", SAMPLE_HEX);
+        assert_eq!(
+            resolve_optional_builder_code_from_env(),
+            Some(B256::from_str(SAMPLE_HEX).expect("valid sample B256"))
+        );
+
+        env::set_var("POLYMARKET_BUILDER_CODE", "   ");
+        assert_eq!(
+            resolve_optional_builder_code_from_env(),
+            Some(B256::from_str(alt_hex).expect("valid alt B256"))
+        );
+
+        match prev_primary {
+            Some(v) => env::set_var("POLYMARKET_BUILDER_CODE", v),
+            None => env::remove_var("POLYMARKET_BUILDER_CODE"),
+        }
+        match prev_secondary {
+            Some(v) => env::set_var("POLY_BUILDER_CODE", v),
+            None => env::remove_var("POLY_BUILDER_CODE"),
+        }
+    }
+
+    #[test]
+    fn build_clob_config_defaults_to_none_and_wires_client() {
+        let cfg_default = build_clob_config(false, None);
+        assert!(format!("{cfg_default:?}").contains("builder_code: None"));
+        assert!(ClobClient::new("https://clob.polymarket.com", cfg_default).is_ok());
+
+        let parsed = B256::from_str(SAMPLE_HEX).expect("valid sample B256");
+        let cfg_with_code = build_clob_config(true, Some(parsed));
+        let dbg = format!("{cfg_with_code:?}");
+        assert!(dbg.contains("use_server_time: true"));
+        assert!(dbg.contains("builder_code: Some("));
+        assert!(ClobClient::new("https://clob.polymarket.com", cfg_with_code).is_ok());
     }
 }
